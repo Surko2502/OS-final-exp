@@ -10,6 +10,21 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+// The runqueue for the hierarchical scheduler (see the commentary below
+// allocpid()).  Declared here so procinit() can initialize its lock.
+struct rq {
+  struct spinlock lock;
+  struct proc *head[NCLASS];
+  struct proc *tail[NCLASS];
+  int nr[NCLASS];
+};
+
+static struct rq rq;
+
+// Serializes sched_setscheduler() calls, so that two processes changing
+// each other's policy cannot deadlock on each other's p->lock.
+static struct spinlock sched_op_lock;
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -51,6 +66,8 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&rq.lock, "rq");
+  initlock(&sched_op_lock, "sched_op");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -102,6 +119,271 @@ allocpid()
   return pid;
 }
 
+// ---------------------------------------------------------------------------
+// Scheduler (scheme B: hierarchical scheduling classes).
+//
+// Three classes are tried in order: rt > fair > idle.  xv6 has no idle
+// process, so when all three queues are empty the scheduler waits for an
+// interrupt (wfi), which is the idle class's behaviour.
+//
+// This is the single-core version: one global runqueue shared by all CPUs,
+// so there is no per-CPU queue, no work stealing and no migration.  The
+// class interface below is the same one a per-CPU version would use.
+//
+// Locking: rq.lock protects queue membership and the scheduling fields.
+// A caller that changes p->state holds p->lock and then takes rq.lock.
+// The scheduler peeks under rq.lock, drops it, then takes p->lock and
+// re-checks.  Lock order is p->lock -> rq.lock, never the reverse.
+// ---------------------------------------------------------------------------
+
+// Insert p after prev (prev == 0 means at the head of its class queue).
+// rq.lock must be held.
+static void
+rq_insert(struct proc *prev, struct proc *p)
+{
+  int q = p->policy;
+
+  p->rq_prev = prev;
+  if (prev) {
+    p->rq_next = prev->rq_next;
+    prev->rq_next = p;
+  } else {
+    p->rq_next = rq.head[q];
+    rq.head[q] = p;
+  }
+  if (p->rq_next)
+    p->rq_next->rq_prev = p;
+  else
+    rq.tail[q] = p;
+  p->on_rq = 1;
+  rq.nr[q]++;
+}
+
+// Remove p from its class queue, if it is on one.  rq.lock must be held.
+static void
+rq_detach(struct proc *p)
+{
+  int q = p->policy;
+
+  if (!p->on_rq)
+    return;
+  if (p->rq_prev)
+    p->rq_prev->rq_next = p->rq_next;
+  else
+    rq.head[q] = p->rq_next;
+  if (p->rq_next)
+    p->rq_next->rq_prev = p->rq_prev;
+  else
+    rq.tail[q] = p->rq_prev;
+  p->rq_prev = p->rq_next = 0;
+  p->on_rq = 0;
+  rq.nr[q]--;
+}
+
+// Smallest vruntime currently in the fair queue; 0 if it is empty.
+// rq.lock must be held.
+static uint64
+fair_min_vruntime(void)
+{
+  struct proc *p;
+  uint64 min = 0;
+  int found = 0;
+
+  for (p = rq.head[SCHED_FAIR]; p; p = p->rq_next) {
+    if (!found || p->vruntime < min) {
+      min = p->vruntime;
+      found = 1;
+    }
+  }
+  return min;
+}
+
+// Class operations.  The runqueue lock is held by the caller.
+// pick_next only peeks; the scheduler detaches the chosen process after
+// taking p->lock and re-checking its state.
+
+static void
+enqueue_fair(struct proc *p)
+{
+  // A new or waking process starts at the queue's minimum vruntime, so a
+  // stale (too small) value cannot let it monopolise the CPU.
+  uint64 min = fair_min_vruntime();
+
+  if (p->vruntime < min)
+    p->vruntime = min;
+  rq_insert(rq.tail[SCHED_FAIR], p);
+}
+
+static void
+enqueue_rt(struct proc *p)
+{
+  struct proc *cur = rq.head[SCHED_RT], *prev = 0;
+
+  // Queue is sorted by descending priority; FIFO among equal priorities.
+  while (cur && cur->rt_prio >= p->rt_prio) {
+    prev = cur;
+    cur = cur->rq_next;
+  }
+  rq_insert(prev, p);
+}
+
+static void
+enqueue_idle(struct proc *p)
+{
+  rq_insert(rq.tail[SCHED_IDLE], p);
+}
+
+static void
+dequeue_proc(struct proc *p)
+{
+  rq_detach(p);
+}
+
+static struct proc *
+pick_rt(void)
+{
+  return rq.head[SCHED_RT];
+}
+
+static struct proc *
+pick_fair(void)
+{
+  struct proc *p, *best = 0;
+
+  for (p = rq.head[SCHED_FAIR]; p; p = p->rq_next)
+    if (best == 0 || p->vruntime < best->vruntime)
+      best = p;
+  return best;
+}
+
+static struct proc *
+pick_idle(void)
+{
+  return rq.head[SCHED_IDLE];
+}
+
+// Return nonzero if the current process should give up the CPU.
+static int
+tick_rt(struct proc *p)
+{
+  int resched = 0;
+
+  if (--p->slice <= 0) {
+    p->slice = RT_SLICE_TICKS;
+    resched = 1; // rotate among equal-priority rt processes
+  }
+  if (rq.head[SCHED_RT] && rq.head[SCHED_RT]->rt_prio > p->rt_prio)
+    resched = 1; // a more urgent rt process became runnable
+  return resched;
+}
+
+static int
+tick_fair(struct proc *p)
+{
+  int w = p->weight > 0 ? p->weight : FAIR_DEFAULT_WEIGHT;
+
+  // vruntime += 1 * (100 / weight); heavier processes accumulate slower.
+  p->vruntime += 100 / w;
+  return 1; // let pick_fair() choose the minimum every tick
+}
+
+static int
+tick_idle(struct proc *p)
+{
+  return rq.head[SCHED_RT] != 0 || rq.head[SCHED_FAIR] != 0;
+}
+
+struct sched_class {
+  const char *name;
+  void (*enqueue)(struct proc *);
+  void (*dequeue)(struct proc *);
+  struct proc *(*pick_next)(void);
+  int (*task_tick)(struct proc *);
+};
+
+static struct sched_class rt_sched_class = {
+    "rt", enqueue_rt, dequeue_proc, pick_rt, tick_rt};
+static struct sched_class fair_sched_class = {
+    "fair", enqueue_fair, dequeue_proc, pick_fair, tick_fair};
+static struct sched_class idle_sched_class = {
+    "idle", enqueue_idle, dequeue_proc, pick_idle, tick_idle};
+
+// Called from usertrap() on every timer interrupt.
+void
+sched_tick(void)
+{
+  struct proc *p = myproc();
+  int resched;
+
+  if (p == 0)
+    return;
+
+  acquire(&rq.lock);
+  resched = p->sclass->task_tick(p);
+  // Any runnable rt process preempts fair and idle.
+  if (p->policy != SCHED_RT && rq.head[SCHED_RT])
+    resched = 1;
+  release(&rq.lock);
+
+  if (resched)
+    yield();
+}
+
+// Change pid's scheduling policy.  prio is the weight (1..100) for
+// SCHED_FAIR and the rt priority (0..99) for SCHED_RT; it is ignored for
+// SCHED_IDLE.  Returns 0 on success, -1 on failure.
+int
+sched_setscheduler(int pid, int policy, int prio)
+{
+  struct proc *p;
+
+  if (policy < SCHED_IDLE || policy > SCHED_RT)
+    return -1;
+
+  acquire(&sched_op_lock);
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == UNUSED || p->pid != pid) {
+      release(&p->lock);
+      continue;
+    }
+
+    acquire(&rq.lock);
+    rq_detach(p); // a running process is not queued; harmless
+    p->policy = policy;
+    switch (policy) {
+    case SCHED_RT:
+      if (prio < 0)
+        prio = 0;
+      if (prio > 99)
+        prio = 99;
+      p->rt_prio = prio;
+      p->slice = RT_SLICE_TICKS;
+      p->sclass = &rt_sched_class;
+      break;
+    case SCHED_FAIR:
+      if (prio < 1)
+        prio = 1;
+      if (prio > 100)
+        prio = 100;
+      p->weight = prio;
+      p->sclass = &fair_sched_class;
+      break;
+    default:
+      p->sclass = &idle_sched_class;
+      break;
+    }
+    if (p->state == RUNNABLE)
+      p->sclass->enqueue(p);
+    release(&rq.lock);
+    release(&p->lock);
+    release(&sched_op_lock);
+    return 0;
+  }
+  release(&sched_op_lock);
+  return -1;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -124,6 +406,17 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // Default scheduling policy: fair class, medium weight.
+  p->policy = SCHED_FAIR;
+  p->sclass = &fair_sched_class;
+  p->weight = FAIR_DEFAULT_WEIGHT;
+  p->rt_prio = RT_DEFAULT_PRIO;
+  p->slice = RT_SLICE_TICKS;
+  p->vruntime = 0;
+  p->on_rq = 0;
+  p->rq_prev = p->rq_next = 0;
+  p->last_cpu = cpuid();
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -155,6 +448,11 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  if (p->on_rq) {
+    acquire(&rq.lock);
+    rq_detach(p);
+    release(&rq.lock);
+  }
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -226,6 +524,9 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  acquire(&rq.lock);
+  p->sclass->enqueue(p);
+  release(&rq.lock);
 
   release(&p->lock);
 }
@@ -299,6 +600,9 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  acquire(&rq.lock);
+  np->sclass->enqueue(np);
+  release(&rq.lock);
   release(&np->lock);
 
   return pid;
@@ -441,31 +745,49 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    // Peek at the highest-priority runnable process: rt, then fair,
+    // then idle.
+    acquire(&rq.lock);
+    p = rt_sched_class.pick_next();
+    if (p == 0)
+      p = fair_sched_class.pick_next();
+    if (p == 0)
+      p = idle_sched_class.pick_next();
+    release(&rq.lock);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if (found == 0) {
+    if (p == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
+      continue;
     }
+
+    // Claim it.  Between the peek and here another CPU may have taken
+    // it, or its state may have changed (e.g. it became a zombie).
+    acquire(&p->lock);
+    acquire(&rq.lock);
+    if (p->state != RUNNABLE || !p->on_rq) {
+      release(&rq.lock);
+      release(&p->lock);
+      continue;
+    }
+    rq_detach(p);
+    p->state = RUNNING;
+    p->last_cpu = cpuid();
+    release(&rq.lock);
+
+    // Switch to chosen process.  It is the process's job
+    // to release its lock and then reacquire it
+    // before jumping back to us.
+    c->proc = p;
+    swtch(&c->context, &p->context);
+
+    // Don't re-enable interrupts on release.
+    mycpu()->intena = 0;
+
+    // Process is done running for now.
+    // It should have changed its p->state before coming back.
+    c->proc = 0;
+    release(&p->lock);
   }
 }
 
@@ -503,6 +825,10 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  acquire(&rq.lock);
+  rq_detach(p); // a running process is not queued; harmless
+  p->sclass->enqueue(p);
+  release(&rq.lock);
   sched();
   release(&p->lock);
 }
@@ -567,6 +893,9 @@ sleep(void)
   acquire(&p->lock);
   if (p->chan != 0) {
     p->state = SLEEPING;
+    acquire(&rq.lock);
+    rq_detach(p); // a running process is not queued; harmless
+    release(&rq.lock);
     sched();
   }
   release(&p->lock);
@@ -589,6 +918,9 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+        acquire(&rq.lock);
+        p->sclass->enqueue(p);
+        release(&rq.lock);
       }
     }
     release(&p->lock);
@@ -610,6 +942,9 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+        acquire(&rq.lock);
+        p->sclass->enqueue(p);
+        release(&rq.lock);
       }
       release(&p->lock);
       return 0;
@@ -696,6 +1031,12 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+    if (p->policy == SCHED_RT)
+      printk(" rt prio=%d", p->rt_prio);
+    else if (p->policy == SCHED_FAIR)
+      printk(" fair weight=%d", p->weight);
+    else
+      printk(" idle");
     printk("\n");
   }
 }

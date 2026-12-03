@@ -1,5 +1,10 @@
 #define SBRK_ERROR ((char *)-1)
 
+// scheduling policies, must match kernel/proc.h
+#define SCHED_IDLE 0
+#define SCHED_FAIR 1
+#define SCHED_RT   2
+
 struct stat;
 
 // system calls
@@ -25,6 +30,7 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+int sched_setscheduler(int pid, int policy, int prio);
 
 // ulib.c
 int stat(const char *, struct stat *);

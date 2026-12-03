@@ -94,6 +94,8 @@ struct proc*    myproc();
 void            procinit(void);
 void            scheduler(void) __attribute__((noreturn));
 void            sched(void);
+void            sched_tick(void);
+int             sched_setscheduler(int, int, int);
 void            sleep_prepare(void*);
 void            sleep(void);
 void            userinit(void);

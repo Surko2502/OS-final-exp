@@ -81,9 +81,11 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
+  // Account the tick and give up the CPU if the scheduling class asks
+  // for it (fair always reschedules; rt only at slice end or when a more
+  // urgent rt process is runnable).
   if (which_dev == 2)
-    yield();
+    sched_tick();
 
   prepare_return();
 

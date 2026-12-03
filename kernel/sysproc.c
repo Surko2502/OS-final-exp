@@ -98,6 +98,18 @@ sys_kill(void)
   return kkill(pid);
 }
 
+// change a process's scheduling policy and priority.
+uint64
+sys_sched_setscheduler(void)
+{
+  int pid, policy, prio;
+
+  argint(0, &pid);
+  argint(1, &policy);
+  argint(2, &prio);
+  return sched_setscheduler(pid, policy, prio);
+}
+
 // return how many clock tick interrupts have occurred
 // since start.
 uint64

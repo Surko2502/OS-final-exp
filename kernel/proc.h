@@ -78,6 +78,18 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// Scheduling policies, picked in this order: rt > fair > idle.
+#define SCHED_IDLE 0 // only runs when nothing else is runnable
+#define SCHED_FAIR 1 // CFS-like: the smallest vruntime runs first
+#define SCHED_RT   2 // highest priority, preempts fair and idle
+#define NCLASS     3
+
+#define RT_SLICE_TICKS      5  // round-robin slice for equal-priority rt
+#define FAIR_DEFAULT_WEIGHT 50 // 1..100; vruntime += 100 / weight per tick
+#define RT_DEFAULT_PRIO     50 // 0..99, larger is more urgent
+
+struct sched_class;
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -101,4 +113,17 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // Scheduling state.  p->lock protects state changes; the runqueue
+  // lock (see proc.c) protects queue membership and these fields.
+  struct sched_class *sclass; // scheduling class this proc belongs to
+  struct proc *rq_prev;       // runqueue links
+  struct proc *rq_next;
+  int on_rq;                  // linked into a runqueue?
+  int policy;                 // SCHED_IDLE, SCHED_FAIR or SCHED_RT
+  int weight;                 // fair: 1..100, larger gets more CPU
+  int rt_prio;                // rt: 0..99, larger preempts smaller
+  int slice;                  // rt: ticks left in current slice
+  uint64 vruntime;            // fair: virtual runtime
+  int last_cpu;               // CPU this proc last ran on
 };

@@ -17,6 +17,7 @@ struct rq {
   struct proc *head[NCLASS];
   struct proc *tail[NCLASS];
   int nr[NCLASS];
+  uint64 fair_floor; // monotonic lower bound on fair vruntime
 };
 
 static struct rq rq;
@@ -180,8 +181,10 @@ rq_detach(struct proc *p)
   rq.nr[q]--;
 }
 
-// Smallest vruntime currently in the fair queue; 0 if it is empty.
-// rq.lock must be held.
+// Lower bound for a fair process entering the runqueue.  It is the
+// smallest vruntime in the fair queue, but never moves backwards: while a
+// single fair process is running the queue is empty, and returning 0
+// would hand a new process a huge unfair credit.  rq.lock must be held.
 static uint64
 fair_min_vruntime(void)
 {
@@ -195,22 +198,34 @@ fair_min_vruntime(void)
       found = 1;
     }
   }
-  return min;
+  if (found && min > rq.fair_floor)
+    rq.fair_floor = min;
+  return rq.fair_floor;
 }
 
 // Class operations.  The runqueue lock is held by the caller.
 // pick_next only peeks; the scheduler detaches the chosen process after
 // taking p->lock and re-checking its state.
 
+// Give a fair process that enters the runqueue from outside (new process,
+// wakeup, class switch) the current minimum vruntime, so a stale small
+// value cannot let it monopolise the CPU.  rq.lock must be held.
+//
+// This must NOT be called when a process yields: its accumulated
+// vruntime is exactly what enforces the weighted CPU share, and boosting
+// it on every yield would flatten the weights into plain round-robin.
 static void
-enqueue_fair(struct proc *p)
+fair_boost(struct proc *p)
 {
-  // A new or waking process starts at the queue's minimum vruntime, so a
-  // stale (too small) value cannot let it monopolise the CPU.
   uint64 min = fair_min_vruntime();
 
   if (p->vruntime < min)
     p->vruntime = min;
+}
+
+static void
+enqueue_fair(struct proc *p)
+{
   rq_insert(rq.tail[SCHED_FAIR], p);
 }
 
@@ -373,6 +388,8 @@ sched_setscheduler(int pid, int policy, int prio)
       p->sclass = &idle_sched_class;
       break;
     }
+    if (p->policy == SCHED_FAIR)
+      fair_boost(p);
     if (p->state == RUNNABLE)
       p->sclass->enqueue(p);
     release(&rq.lock);
@@ -417,6 +434,12 @@ found:
   p->on_rq = 0;
   p->rq_prev = p->rq_next = 0;
   p->last_cpu = cpuid();
+
+  // Start at the queue's current minimum vruntime, not at zero, so a
+  // new process cannot monopolise the CPU with a huge unfair credit.
+  acquire(&rq.lock);
+  fair_boost(p);
+  release(&rq.lock);
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -771,6 +794,10 @@ scheduler(void)
       continue;
     }
     rq_detach(p);
+    // p leaves the queue to run; keep the fair floor from falling back to
+    // zero while it (and only it) is off the queue.
+    if (p->policy == SCHED_FAIR && p->vruntime > rq.fair_floor)
+      rq.fair_floor = p->vruntime;
     p->state = RUNNING;
     p->last_cpu = cpuid();
     release(&rq.lock);
@@ -919,6 +946,8 @@ wakeup(void *chan)
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
         acquire(&rq.lock);
+        if (p->policy == SCHED_FAIR)
+          fair_boost(p);
         p->sclass->enqueue(p);
         release(&rq.lock);
       }
@@ -943,6 +972,8 @@ kkill(int pid)
         // Wake process from sleep().
         p->state = RUNNABLE;
         acquire(&rq.lock);
+        if (p->policy == SCHED_FAIR)
+          fair_boost(p);
         p->sclass->enqueue(p);
         release(&rq.lock);
       }

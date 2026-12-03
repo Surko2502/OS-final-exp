@@ -40,22 +40,30 @@ burn(uint start, uint deadline)
   return rounds;
 }
 
+// One record per worker, written in a single write() so records from
+// different workers cannot interleave in the pipe.
+struct result {
+  int id;
+  uint64 c1;
+  uint64 c2;
+};
+
 static void
-worker(int fd, int policy, int prio)
+worker(int fd, int id, int policy, int prio)
 {
   uint start = uptime();
-  uint64 c1, c2;
+  struct result r;
 
   if (sched_setscheduler(getpid(), policy, prio) < 0) {
     printf("sched_setscheduler(%d, %d) failed\n", policy, prio);
     exit(1);
   }
 
-  c1 = burn(start, PHASE_TICKS);
-  c2 = burn(start, 2 * PHASE_TICKS);
+  r.id = id;
+  r.c1 = burn(start, PHASE_TICKS);
+  r.c2 = burn(start, 2 * PHASE_TICKS);
 
-  write(fd, &c1, sizeof(c1));
-  write(fd, &c2, sizeof(c2));
+  write(fd, &r, sizeof(r));
   exit(0);
 }
 
@@ -86,6 +94,7 @@ int
 main(void)
 {
   int fd[2], pids[3];
+  struct result rs[3];
   uint64 c[3][2];
   uint64 t1, t2;
   int i;
@@ -98,15 +107,15 @@ main(void)
   // fair100, fair25 and an idle worker.
   if ((pids[0] = fork()) == 0) {
     close(fd[0]);
-    worker(fd[1], SCHED_FAIR, 100);
+    worker(fd[1], 0, SCHED_FAIR, 100);
   }
   if ((pids[1] = fork()) == 0) {
     close(fd[0]);
-    worker(fd[1], SCHED_FAIR, 25);
+    worker(fd[1], 1, SCHED_FAIR, 25);
   }
   if ((pids[2] = fork()) == 0) {
     close(fd[0]);
-    worker(fd[1], SCHED_IDLE, 0);
+    worker(fd[1], 2, SCHED_IDLE, 0);
   }
   close(fd[1]);
 
@@ -118,11 +127,20 @@ main(void)
   for (i = 0; i < 3; i++)
     wait(0);
 
-  if (readfull(fd[0], c, (int)sizeof(c)) != (int)sizeof(c)) {
+  if (readfull(fd[0], rs, (int)sizeof(rs)) != (int)sizeof(rs)) {
     printf("short read\n");
     exit(1);
   }
   close(fd[0]);
+
+  for (i = 0; i < 3; i++) {
+    if (rs[i].id < 0 || rs[i].id > 2) {
+      printf("bad record\n");
+      exit(1);
+    }
+    c[rs[i].id][0] = rs[i].c1;
+    c[rs[i].id][1] = rs[i].c2;
+  }
 
   t1 = c[0][0] + c[1][0] + c[2][0];
   t2 = c[0][1] + c[1][1] + c[2][1];
